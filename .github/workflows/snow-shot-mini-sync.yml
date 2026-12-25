@@ -1,3 +1,4 @@
+# Mini-only pipeline: sync upstream, build the Windows Mini installer, sign the feed, publish.
 name: Mini sync and build
 
 on:
