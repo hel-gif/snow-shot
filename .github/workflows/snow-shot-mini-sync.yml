@@ -108,11 +108,15 @@ jobs:
           git fetch upstream --tags --force
           git merge --no-edit "upstream/main"
           git submodule update --init --recursive
+          # Retry the push itself: a rebase that stops on a conflict would leave
+          # HEAD detached, and the next push would then publish that half-applied
+          # commit to main. Merging origin/main keeps HEAD on a real branch.
           for attempt in 1 2 3; do
-            git pull --rebase --autostash origin main || true
             if git push origin HEAD:main; then
               exit 0
             fi
+            git fetch origin main
+            git merge --no-edit origin/main
             sleep 5
           done
           echo "Could not push the merged upstream commits." >&2
@@ -135,10 +139,11 @@ jobs:
           fi
           git commit -m "chore: record sync time"
           for attempt in 1 2 3; do
-            git pull --rebase --autostash origin main || true
             if git push origin HEAD:main; then
               exit 0
             fi
+            git fetch origin main
+            git merge --no-edit origin/main
             sleep 5
           done
           exit 1
@@ -305,9 +310,11 @@ jobs:
           if ($LASTEXITCODE -eq 0) { exit 0 }
           git commit -m "chore: mark ${{ needs.sync.outputs.tag }} as built"
           for ($attempt = 1; $attempt -le 3; $attempt++) {
-            git pull --rebase --autostash origin main 2>&1 | Out-Null
             git push origin HEAD:main
             if ($LASTEXITCODE -eq 0) { exit 0 }
+            git fetch origin main
+            git merge --no-edit origin/main
+            if ($LASTEXITCODE -ne 0) { throw 'Could not merge origin/main.' }
             Start-Sleep -Seconds 5
           }
           throw 'Could not record the built release.'
