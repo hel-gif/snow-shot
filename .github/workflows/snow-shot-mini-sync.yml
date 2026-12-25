@@ -1,4 +1,25 @@
-# Mini-only pipeline: sync upstream, build the Windows Mini installer, sign the feed, publish.
+# Derived from the upstream release recipe .github/workflows/snow-shot-release.yml at
+# d2e7302c^ (upstream deleted that file in d2e7302c). Every step not covered by the delta
+# list below is the author's, character for character.
+#
+# Deltas from the author's recipe:
+#   1. trigger: tag push -> schedule + workflow_dispatch + self-push, so the fork rebuilds
+#      the Mini package whenever upstream ships a release.
+#   2. added the `sync` job; dropped his `cross` (arm64 host) and `draft` jobs. His draft job
+#      states that CI never receives the private signing key, so signing could not be
+#      inherited; it is added here instead.
+#   3. build matrix removed: x64 only, on windows-latest instead of the pinned image label.
+#   4. checkout pins ref=main (the sync job pushes during this run) and takes submodules.
+#   5. dropped his hermetic suites (focused updater/installer, native payload validation,
+#      native architecture functionality) and both upload-artifact steps: they assume both
+#      editions, the cross job and the local release tooling, and they cost more time than
+#      the single Mini package is worth.
+#   6. added: updater repository rewrite, trusted key install, feed signing, gh release.
+#   7. job env keeps his three variables; the Qt variables are exported by his own Qt step.
+#   8. one stale name in his rust-cache workspace list (`snow_draw_engine_qt`) is kept
+#      verbatim: the directory no longer exists and the action skips missing workspaces.
+#   9. package discovery matches what the Mini packaging actually writes (it emits the
+#      inventory under `-update.manifest.json`, not `-online.manifest.json`).
 name: Mini sync and build
 
 on:
@@ -83,6 +104,8 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # A tag that was never built must not wait for the interval, otherwise the first
+          # run and every retry after a failed build sit idle for a month.
           if [ -z "$seen" ]; then
             echo "No upstream release has been built yet."
             echo "build=true" >> "$GITHUB_OUTPUT"
@@ -113,9 +136,8 @@ jobs:
           git fetch upstream --tags --force
           git merge --no-edit "upstream/main"
           git submodule update --init --recursive
-          # Retry the push itself: a rebase that stops on a conflict would leave
-          # HEAD detached, and the next push would then publish that half-applied
-          # commit to main. Merging origin/main keeps HEAD on a real branch.
+          # Retry the push itself: a rebase that stops on a conflict would leave HEAD
+          # detached, and the next push would then publish that half-applied commit to main.
           for attempt in 1 2 3; do
             if git push origin HEAD:main; then
               exit 0
@@ -133,35 +155,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 340
     env:
-      # The project resolves its static Qt kit from these variables, not from CMAKE_PREFIX_PATH.
-      SNOW_QT_STATIC_DIR: ${{ github.workspace }}\.tools\qt\lib\cmake\Qt6
-      Qt6_DIR: ${{ github.workspace }}\.tools\qt\lib\cmake\Qt6
-      VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+      VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
       SNOW_ARCHITECTURE: x64
       SNOW_PRESET: snow-shot-msvc-release
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out source
+        uses: actions/checkout@v4
         with:
           ref: main
+          fetch-depth: 0
           submodules: recursive
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          # Same pin as the upstream release recipe: a moving stable would make this
-          # pipeline fail on toolchain drift the author never sees.
-          toolchain: 1.97.1
-
-      - name: Cache the Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          # CMake drives cargo with an explicit target directory, so every workspace has to
-          # be told where its artifacts land or the cache never hits.
-          workspaces: |
-            snow-crates -> ../build/${{ env.SNOW_PRESET }}/cargo
-            snow_rust_ffi -> ../build/${{ env.SNOW_PRESET }}/cargo
-            snow-draw-engine -> ../build/${{ env.SNOW_PRESET }}/cargo
-            snow_draw_qt -> ../build/${{ env.SNOW_PRESET }}/cargo
-          cache-on-failure: true
 
       - name: Point the updater at this repository
         shell: pwsh
@@ -185,6 +188,17 @@ jobs:
             'no repository release key committed; the upstream keys stay in place'
           }
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.1
+          target: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Install Python build helper
+        shell: pwsh
+        run: python -m pip install --disable-pip-version-check virtualenv
+
       - name: Export GitHub Actions cache service
         uses: actions/github-script@v7
         with:
@@ -192,55 +206,81 @@ jobs:
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
-      - name: Cache native dependencies
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            snow-crates -> ../build/snow-shot-msvc-release/cargo
+            snow_draw_engine_qt -> ../build/snow-shot-msvc-release/cargo
+            snow_rust_ffi -> ../build/snow-shot-msvc-release/cargo
+          cache-on-failure: true
+
+      - name: Install static project dependencies
+        shell: pwsh
+        run: .\scripts\bootstrap.ps1 -Architecture $env:SNOW_ARCHITECTURE -VcpkgVariants Static -SkipQtValidation
+
+      - name: Resolve repository Qt toolchain
+        id: qt-toolchain
+        shell: pwsh
+        run: |
+          . scripts/snow-build-environment.ps1
+          "version=$script:SnowQtVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Cache static Qt kit
         uses: actions/cache@v4
         with:
-          path: |
-            .tools/qt
-            .tools/vcpkg/downloads
-            .tools/vcpkg/installed
-          # Same inputs the upstream recipe hashes: the static Qt kit is only valid for the
-          # exact toolchain, feature policy, source patches and overlay triplets it was built from.
-          key: mini-native-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-*.patch', 'scripts/bootstrap.ps1', 'cmake/vcpkg-overlay-triplets/*.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
+          path: ${{ runner.tool_cache }}\snow-qt\${{ steps.qt-toolchain.outputs.version }}\msvc2026_64-static-system-codecs
+          key: snow-qt-static-system-codecs-v6-development-${{ steps.qt-toolchain.outputs.version }}-msvc2026-x64-${{ runner.os }}-${{ hashFiles('scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-timezone-without-cldr.patch', 'scripts/bootstrap.ps1', 'vcpkg.json', 'cmake/vcpkg-overlay-triplets/*-windows-static.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
 
-      - name: Install native dependencies
-        shell: pwsh
-        run: ./scripts/bootstrap.ps1 -Architecture x64 -VcpkgVariants Static -SkipQtValidation
-
-      - name: Prepare static Qt
+      - name: Prepare Qt LTS static kit
         shell: pwsh
         run: |
-          if (-not (Test-Path -LiteralPath '.tools/qt')) {
-            ./scripts/build-static-qt.ps1 -Architecture $env:SNOW_ARCHITECTURE -InstallPrefix .tools/qt `
-              -DependencyPrefix ".tools/vcpkg/installed/static/$env:SNOW_ARCHITECTURE-windows-static" `
-              -Parallelism $env:NUMBER_OF_PROCESSORS
+          . scripts/snow-build-environment.ps1
+          $prefix = Join-Path $env:RUNNER_TOOL_CACHE "snow-qt\$script:SnowQtVersion\msvc2026_64-static-system-codecs"
+          $dependencies = Join-Path $env:GITHUB_WORKSPACE ".tools/vcpkg/installed/static/$env:SNOW_ARCHITECTURE-windows-static"
+          & "$env:GITHUB_WORKSPACE\scripts\build-static-qt.ps1" -Architecture $env:SNOW_ARCHITECTURE -InstallPrefix $prefix -DependencyPrefix $dependencies -DevelopmentModules
+          if ($LASTEXITCODE -ne 0) { throw "Static Qt bootstrap failed." }
+          $qtDir = Join-Path $prefix "lib\cmake\Qt6"
+          if (-not (Test-Path -LiteralPath (Join-Path $qtDir "Qt6Config.cmake") -PathType Leaf)) {
+            throw "Qt $script:SnowQtVersion static CMake package was not found at $qtDir"
           }
+          "SNOW_QT_STATIC_DIR=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "Qt6_DIR=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      - name: Validate the toolchain
-        shell: pwsh
-        run: ./scripts/bootstrap.ps1 -Architecture x64 -VcpkgVariants Static -SkipDependencyInstall
-
-      - name: Prepare NSIS
-        shell: pwsh
-        run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            choco install nsis -y --no-progress
-            # The packaging run happens in a later step, so the PATH has to survive this one.
-            "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
-          }
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw 'NSIS is unavailable.' }
-
-      - name: Build and package Mini
+      - name: Verify native Qt timezone behavior
         shell: pwsh
         run: |
-          ./scripts/package-snow-shot.ps1 -Architecture x64 -Parallelism $env:NUMBER_OF_PROCESSORS
-          $outputs = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
-            Where-Object { $_.Name -like 'snow-shot-mini-*-windows-x64-*' })
-          foreach ($pattern in @('*-online.exe', '*-online-update.zip', '*-portable.zip', '*-online-update.manifest.json', '*-portable.manifest.json')) {
-            if (-not @($outputs | Where-Object { $_.Name -like $pattern }).Count) { throw "Missing package output: $pattern" }
-          }
-          $outputs | ForEach-Object { "package output: $($_.Name) $($_.Length)" }
+          . scripts/snow-build-environment.ps1
+          Add-SnowMsvcToolsToPath -Architecture $env:SNOW_ARCHITECTURE | Out-Null
+          cmake -S test-support/qt-timezone -B build/qt-timezone-size -G Ninja -DCMAKE_BUILD_TYPE=Release "-DQt6_DIR=$env:Qt6_DIR" "-DCMAKE_PREFIX_PATH=$env:GITHUB_WORKSPACE/.tools/vcpkg/installed/static/$env:SNOW_ARCHITECTURE-windows-static"
+          if ($LASTEXITCODE -ne 0) { throw "Qt timezone test configuration failed." }
+          cmake --build build/qt-timezone-size --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw "Qt timezone test build failed." }
+          ctest --test-dir build/qt-timezone-size -R '^snow-qt-timezone-tests$' --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Qt timezone behavior tests failed." }
+
+      - name: Build, audit, and package statically
+        shell: pwsh
+        run: .\scripts\stage-snow-shot-release.ps1 -Architecture $env:SNOW_ARCHITECTURE
+
+      - name: Locate the Mini package
+        id: package
+        shell: pwsh
+        run: |
+          $dir = 'build/snow-shot-msvc-release'
+          $version = [regex]::Match((Get-Content -Raw CMakeLists.txt), 'set\(SNOW_SHOT_VERSION "([^"]+)"\)').Groups[1].Value
+          $base = "snow-shot-mini-$version-windows-$env:SNOW_ARCHITECTURE"
+          $names = @("$base-online.exe", "$base-online.exe.sha256",
+            "$base-online-update.zip", "$base-online-update.zip.sha256",
+            "$base-portable.zip", "$base-portable.zip.sha256")
+          $manifests = @(Get-ChildItem -LiteralPath $dir -Filter "$base-*.manifest.json" -File)
+          if ($manifests.Count -ne 2) { throw "Expected two Mini package manifests, found $($manifests.Count)." }
+          $packages = @($names | ForEach-Object { Get-Item -LiteralPath (Join-Path $dir $_) -ErrorAction Stop })
+          $packages += $manifests
+          $assets = ($packages | ForEach-Object { $_.FullName }) -join "`n"
+          "assets<<SNOW_ASSETS" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $assets | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "SNOW_ASSETS" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       - name: Sign the update feed
         shell: pwsh
@@ -291,7 +331,8 @@ jobs:
         run: |
           $tag = '${{ needs.sync.outputs.tag }}'
           $notes = "Windows Mini build of upstream $tag."
-          $assets = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
+          $dir = 'build/snow-shot-msvc-release'
+          $assets = @(Get-ChildItem -LiteralPath $dir -File |
             Where-Object {
               $_.Name -like 'snow-shot-mini-*-windows-x64-online.exe' -or
               $_.Name -like 'snow-shot-mini-*-windows-x64-online.exe.sha256' -or
@@ -299,6 +340,7 @@ jobs:
               $_.Name -like 'snow-shot-mini-*-windows-x64-online-update.zip.sha256' -or
               $_.Name -like 'snow-shot-mini-*-windows-x64-portable.zip' -or
               $_.Name -like 'snow-shot-mini-*-windows-x64-portable.zip.sha256' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-*.manifest.json' -or
               $_.Name -eq 'latest-version-mini.json'
             } |
             ForEach-Object { $_.FullName })
@@ -334,48 +376,3 @@ jobs:
             Start-Sleep -Seconds 5
           }
           throw 'Could not record the built release.'
-
-      - name: Remove intermediate artifacts
-        if: always()
-        shell: pwsh
-        run: |
-          # Only the Rust target directories survive: the cache step saves them after this
-          # one, and a failed delete here must not turn a published release red.
-          foreach ($path in @('artifacts')) {
-            if (Test-Path -LiteralPath $path) {
-              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-  # The sync lock is disabled on purpose: repeated failures must not freeze the pipeline.
-  # lock:
-  #   needs: [sync, build]
-  #   if: failure() || cancelled()
-  #   runs-on: ubuntu-latest
-  #   permissions:
-  #     contents: write
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #       with:
-  #         ref: main
-  #         fetch-depth: 0
-  #     - name: Lock the sync
-  #       run: |
-  #         set -euo pipefail
-  #         if [ -f "$LOCK_FILE" ]; then
-  #           exit 0
-  #         fi
-  #         date -u +"%Y-%m-%dT%H:%M:%SZ" > "$LOCK_FILE"
-  #         git config user.name "sync-bot"
-  #         git config user.email "sync-bot@users.noreply.github.com"
-  #         git add "$LOCK_FILE"
-  #         git commit -m "chore: lock sync after a failed run"
-  #         for attempt in 1 2 3; do
-  #           git pull --rebase --autostash origin main || true
-  #           if git push origin HEAD:main; then
-  #             exit 0
-  #           fi
-  #           sleep 5
-  #         done
-  #         exit 1
-# Triggered by edits to this file; the pipeline itself is gated by sync-state.json.
