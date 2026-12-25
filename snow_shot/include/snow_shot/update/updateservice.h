@@ -59,7 +59,7 @@ class UpdateService final : public QObject {
         QUrl githubApiUrl =
             QUrl(QStringLiteral("https://api.github.com/repos/hel-gif/snow-shot/releases"));
         QUrl giteeApiUrl =
-            QUrl(QStringLiteral("https://gitee.com/api/v5/repos/hel-gif/snow-shot/releases"));
+            QUrl(QStringLiteral("https://gitee.com/api/v5/repos/mg-chao/snow-apps/releases"));
         // Native-driver injection keeps policy tests independent of installed applications.
         std::function<std::unique_ptr<detail::MacOSUpdateDriver>()> macOSDriverFactory;
         // Unset follows the installed distribution. Tests may select the Store policy explicitly.
