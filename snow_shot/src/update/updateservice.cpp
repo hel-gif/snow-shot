@@ -955,8 +955,7 @@ const UpdateStatus& UpdateService::status() const {
     return m_impl->status;
 }
 UpdateCapabilities UpdateService::capabilities() const {
-    // This build ships without a signed update feed.
-    return {};
+    return {!managedByStore(), !managedByStore(), !managedByStore()};
 }
 
 void UpdateService::setHandoffApproval(QObject* context, std::function<bool()> approval) {
@@ -1012,7 +1011,7 @@ bool UpdateService::handoffPending() const {
 }
 
 void UpdateService::start() {
-    if (m_impl->started || managedByStore() || !capabilities().check) {
+    if (m_impl->started || managedByStore()) {
         return;
     }
     m_impl->started = true;
@@ -1108,16 +1107,10 @@ void UpdateService::setProgressAppearance(const QJsonObject& appearance) {
 }
 
 void UpdateService::check(bool manual) {
-    if (!capabilities().check) {
-        return;
-    }
     m_impl->request(Operation::Check, manual ? Trigger::User : Trigger::Periodic);
 }
 
 void UpdateService::download() {
-    if (!capabilities().download) {
-        return;
-    }
     m_impl->request(Operation::Download, Trigger::User);
 }
 
