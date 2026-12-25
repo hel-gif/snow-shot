@@ -344,3 +344,4 @@ jobs:
   #           sleep 5
   #         done
   #         exit 1
+# Triggered by edits to this file; the pipeline itself is gated by sync-state.json.
