@@ -182,11 +182,23 @@ jobs:
           cmake --install build/snow-shot-msvc-release --config Release --component SnowShotMini --prefix $stage
           if ($LASTEXITCODE -ne 0) { throw 'Mini install failed.' }
 
-      - name: Archive
+      - name: Prepare NSIS
         shell: pwsh
         run: |
-          $archive = "artifacts/snow-shot-mini-${{ needs.sync.outputs.tag }}-x64.zip"
-          Compress-Archive -Path artifacts/snow-shot-mini/* -DestinationPath $archive -CompressionLevel Optimal
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
+          }
+          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw 'NSIS is unavailable.' }
+
+      - name: Package the Mini installer
+        shell: pwsh
+        run: |
+          ./scripts/package-snow-shot.ps1 -Architecture x64 -SkipBuild -Parallelism $env:NUMBER_OF_PROCESSORS
+          $installers = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -Filter '*mini*.exe' -File |
+            Where-Object { $_.Length -gt 1MB })
+          if ($installers.Count -eq 0) { throw 'No Mini installer was produced.' }
+          $installers | ForEach-Object { "installer: $($_.Name) $($_.Length)" }
 
       - name: Publish release
         shell: pwsh
@@ -195,12 +207,15 @@ jobs:
         run: |
           $tag = '${{ needs.sync.outputs.tag }}'
           $notes = "Windows Mini build of upstream $tag."
-          $archive = (Get-ChildItem -LiteralPath 'artifacts' -Filter '*.zip' -File | Select-Object -First 1).FullName
+          $assets = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
+            Where-Object { $_.Name -like '*mini*' -and $_.Extension -in @('.exe', '.sha256', '.json') } |
+            ForEach-Object { $_.FullName })
+          if ($assets.Count -eq 0) { throw 'Nothing to publish.' }
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag "$archive" --clobber
+            gh release upload $tag @assets --clobber
           } else {
-            gh release create $tag "$archive" --title $tag --notes $notes
+            gh release create $tag @assets --title $tag --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
 
