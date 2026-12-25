@@ -5,6 +5,11 @@ on:
     # Checked daily; the sync itself only runs once the interval has elapsed.
     - cron: "17 3 * * *"
   workflow_dispatch:
+    inputs:
+      force:
+        description: "Rebuild even when the upstream release was already synced"
+        type: boolean
+        default: false
   push:
     paths:
       - ".github/workflows/snow-shot-mini-sync.yml"
@@ -49,6 +54,7 @@ jobs:
         if: steps.lock.outputs.locked != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           tag=$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)
@@ -66,6 +72,11 @@ jobs:
           )
           echo "upstream tag: $tag, last synced tag: $seen, last sync: $last"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "${FORCE:-false}" = "true" ]; then
+            echo "Forced rebuild requested."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [ "$tag" = "$seen" ]; then
             echo "Upstream release already synced."
             echo "build=false" >> "$GITHUB_OUTPUT"
@@ -98,20 +109,22 @@ jobs:
           git submodule update --init --recursive
           git push origin HEAD:main
 
-      - name: Record sync state
+      - name: Record sync time
         if: steps.decide.outputs.build == 'true'
         run: |
           set -euo pipefail
-          python3 - "${{ steps.decide.outputs.tag }}" <<'PY'
-          import datetime, json, pathlib, sys
+          python3 - <<'PY'
+          import datetime, json, pathlib
           path = pathlib.Path(".github/sync-state.json")
           state = json.loads(path.read_text()) if path.exists() else {}
           state["lastSync"] = datetime.date.today().isoformat()
-          state["upstreamTag"] = sys.argv[1]
           path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
           PY
           git add "$STATE_FILE"
-          git commit -m "chore: record sync of ${{ steps.decide.outputs.tag }}"
+          if git diff --cached --quiet; then
+            exit 0
+          fi
+          git commit -m "chore: record sync time"
           git push origin HEAD:main
 
   build:
@@ -188,6 +201,22 @@ jobs:
             gh release create $tag "$archive" --title $tag --notes $notes
           }
           if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
+
+      - name: Record the built release
+        shell: pwsh
+        run: |
+          $file = '.github/sync-state.json'
+          $state = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
+          $state | Add-Member -NotePropertyName upstreamTag -NotePropertyValue '${{ needs.sync.outputs.tag }}' -Force
+          $state | ConvertTo-Json | Set-Content -LiteralPath $file
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git add $file
+          git diff --cached --quiet
+          if ($LASTEXITCODE -ne 0) {
+            git commit -m "chore: mark ${{ needs.sync.outputs.tag }} as built"
+            git push origin HEAD:main
+          }
 
   lock:
     needs: [sync, build]
