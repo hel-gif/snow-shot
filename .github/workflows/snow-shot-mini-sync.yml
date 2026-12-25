@@ -20,6 +20,9 @@
 #      verbatim: the directory no longer exists and the action skips missing workspaces.
 #   9. package discovery matches what the Mini packaging actually writes (it emits the
 #      inventory under `-update.manifest.json`, not `-online.manifest.json`).
+#  10. patched scripts/build-static-qt.ps1: the archive directory is created before the
+#      download. His Save-RemoteFile opens the file without creating its parent, so a clean
+#      machine without that directory always failed with "Could not find a part of the path".
 name: Mini sync and build
 
 on:

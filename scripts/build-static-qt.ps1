@@ -564,6 +564,7 @@ $sourceUrls = @(
     "$($QtMirrorBaseUrl.TrimEnd('/'))/$sourceRelativePath",
     "https://download.qt.io/official_releases/$sourceRelativePath"
 ) | Select-Object -Unique
+New-Item -ItemType Directory -Force -Path ([System.IO.Path]::GetDirectoryName($sourceDirectory)) | Out-Null
 
 if (-not (Test-Path -LiteralPath $sourceDirectory -PathType Container)) {
     if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) {
