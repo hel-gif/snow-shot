@@ -61,9 +61,17 @@ $updateFiles = Get-Inventory $updateManifest
 $portableFiles = Get-Inventory $portableManifest
 
 foreach ($manifest in @($updateManifest, $portableManifest)) {
-    $declared = (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).Archive
-    if ($declared.Sha256 -ne (Get-FileHash -LiteralPath $manifest.Replace('.manifest.json', '.zip') -Algorithm SHA256).Hash.ToLowerInvariant()) {
-        throw "archive hash does not match $(Split-Path -Leaf $manifest)"
+    $audit = Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json
+    # The online manifest drops Archive and declares the NSIS installer instead.
+    $declared = if ($null -ne $audit.PSObject.Properties['Archive']) { $audit.Archive }
+    elseif ($null -ne $audit.PSObject.Properties['Installer']) { $audit.Installer }
+    else { throw "package manifest declares no artifact: $(Split-Path -Leaf $manifest)" }
+    $artifact = Join-Path $BuildDirectory ([string]$declared.Path)
+    if (-not (Test-Path -LiteralPath $artifact)) { throw "manifest artifact is missing: $($declared.Path)" }
+    $hash = (Get-FileHash -LiteralPath $artifact -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ([long]$declared.Bytes -ne [long](Get-Item -LiteralPath $artifact).Length -or
+        ([string]$declared.Sha256).ToLowerInvariant() -ne $hash) {
+        throw "declared artifact does not match the produced file: $($declared.Path)"
     }
 }
 
