@@ -35,6 +35,7 @@
 - 🧩 **Finish the picture.** Stitch images, split them into pieces, or sketch on a full-screen canvas.
 - 🎨 **Make it yours.** Customize shortcuts, toolbars, themes, and export preferences. Use the interface in English, Simplified Chinese, or Traditional Chinese.
 - 🔌 **Connect your workflow.** Enable MCP integration to let a compatible AI client use supported Snow Shot tools.
+- ⌨️ **Low-level hotkey hooks.** Shortcuts the system registry already owns, such as Win+Shift+S, R, and T, are claimed by a low-level keyboard hook so they still reach Snow Shot.
 
 <a id="download"></a>
 

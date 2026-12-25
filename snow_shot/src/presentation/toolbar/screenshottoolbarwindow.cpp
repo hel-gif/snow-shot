@@ -49,7 +49,12 @@ ScreenshotToolPalette::Options screenshotToolbarOptions() {
     options.showCopyAfterRecognition = true;
     options.showTextTranslationTool = true;
     options.showTableTool = true;
-    options.showQrTool = true;
+    options.showQrTool =
+#if SNOW_SHOT_ENABLE_QR_RECOGNITION
+        true;
+#else
+        false;
+#endif
     options.showImageConversionTools = true;
     options.showScreenRecordButton = true;
     options.showScrollingScreenshotTool = true;

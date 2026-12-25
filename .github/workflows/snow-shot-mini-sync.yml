@@ -1,0 +1,214 @@
+name: Mini sync and build
+
+on:
+  schedule:
+    # Checked daily; the sync itself only runs once the interval has elapsed.
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+  push:
+    paths:
+      - ".github/workflows/snow-shot-mini-sync.yml"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mini-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: mg-chao/snow-shot
+  SYNC_INTERVAL_DAYS: "31"
+  LOCK_FILE: .github/sync-lock
+  STATE_FILE: .github/sync-state.json
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.decide.outputs.build }}
+      tag: ${{ steps.decide.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Stop when the sync is locked
+        id: lock
+        run: |
+          if [ -f "$LOCK_FILE" ]; then
+            echo "Sync is locked. Delete $LOCK_FILE after fixing the failure." >> "$GITHUB_STEP_SUMMARY"
+            echo "locked=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "locked=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Resolve upstream release and interval
+        id: decide
+        if: steps.lock.outputs.locked != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/latest" --jq .tag_name)
+          last=$(python3 - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["STATE_FILE"])
+          print(json.loads(path.read_text())["lastSync"] if path.exists() else "")
+          PY
+          )
+          seen=$(python3 - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ["STATE_FILE"])
+          print(json.loads(path.read_text()).get("upstreamTag", "") if path.exists() else "")
+          PY
+          )
+          echo "upstream tag: $tag, last synced tag: $seen, last sync: $last"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ "$tag" = "$seen" ]; then
+            echo "Upstream release already synced."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if python3 - "$last" "$SYNC_INTERVAL_DAYS" <<'PY'
+          import datetime, sys
+          last, days = sys.argv[1], int(sys.argv[2])
+          if not last:
+              raise SystemExit(1)
+          elapsed = (datetime.date.today() - datetime.date.fromisoformat(last)).days
+          raise SystemExit(0 if elapsed < days else 1)
+          PY
+          then
+            echo "Interval not elapsed yet."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
+          git fetch upstream --tags --force
+          git merge --no-edit "upstream/main"
+          git submodule update --init --recursive
+          git push origin HEAD:main
+
+      - name: Record sync state
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          python3 - "${{ steps.decide.outputs.tag }}" <<'PY'
+          import datetime, json, pathlib, sys
+          path = pathlib.Path(".github/sync-state.json")
+          state = json.loads(path.read_text()) if path.exists() else {}
+          state["lastSync"] = datetime.date.today().isoformat()
+          state["upstreamTag"] = sys.argv[1]
+          path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+          PY
+          git add "$STATE_FILE"
+          git commit -m "chore: record sync of ${{ steps.decide.outputs.tag }}"
+          git push origin HEAD:main
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          submodules: recursive
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Point the updater at this repository
+        shell: pwsh
+        run: |
+          $file = 'snow_shot/rust/snow-shot-updater/src/github.rs'
+          $text = Get-Content -LiteralPath $file -Raw
+          Set-Content -LiteralPath $file -Value $text.Replace('mg-chao/snow-shot', 'hel-gif/snow-shot') -NoNewline
+
+      - name: Cache native dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            .tools/qt
+            .tools/vcpkg/downloads
+            .tools/vcpkg/installed
+          key: mini-native-${{ needs.sync.outputs.tag }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'scripts/qt-toolchain.json') }}
+          restore-keys: mini-native-
+
+      - name: Prepare static Qt
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath '.tools/qt')) {
+            ./scripts/build-static-qt.ps1 -InstallPrefix .tools/qt -Parallelism $env:NUMBER_OF_PROCESSORS
+          }
+
+      - name: Bootstrap
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1 -Qt6Dir .tools/qt -VcpkgVariants Static
+
+      - name: Build Mini
+        shell: pwsh
+        run: ./scripts/build.ps1 -Preset snow-shot-msvc-release -SkipBootstrap
+
+      - name: Stage Mini
+        shell: pwsh
+        run: |
+          $stage = 'artifacts/snow-shot-mini'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          cmake --install build/snow-shot-msvc-release --config Release --component SnowShotMini --prefix $stage
+          if ($LASTEXITCODE -ne 0) { throw 'Mini install failed.' }
+
+      - name: Archive
+        shell: pwsh
+        run: |
+          $archive = "artifacts/snow-shot-mini-${{ needs.sync.outputs.tag }}-x64.zip"
+          Compress-Archive -Path artifacts/snow-shot-mini/* -DestinationPath $archive -CompressionLevel Optimal
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ needs.sync.outputs.tag }}'
+          $notes = "Windows Mini build of upstream $tag."
+          $archive = (Get-ChildItem -LiteralPath 'artifacts' -Filter '*.zip' -File | Select-Object -First 1).FullName
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "$archive" --clobber
+          } else {
+            gh release create $tag "$archive" --title $tag --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw 'Publishing the release failed.' }
+
+  lock:
+    needs: [sync, build]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+      - name: Lock the sync
+        run: |
+          set -euo pipefail
+          if [ -f "$LOCK_FILE" ]; then
+            exit 0
+          fi
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > "$LOCK_FILE"
+          git config user.name "sync-bot"
+          git config user.email "sync-bot@users.noreply.github.com"
+          git add "$LOCK_FILE"
+          git commit -m "chore: lock sync after a failed run"
+          git push origin HEAD:main

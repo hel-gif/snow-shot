@@ -1135,6 +1135,7 @@ if(WIN32)
         include/snow_shot/platform/windows/windowalwaysontop.h
         src/platform/windows/windowalwaysontop.cpp
         src/platform/windows/globalshortcutbackend.cpp
+        src/platform/windows/lowlevelshortcutbackend.cpp
         src/platform/windows/focusedfullscreenwindow.cpp)
 elseif(APPLE)
     enable_language(OBJCXX)
