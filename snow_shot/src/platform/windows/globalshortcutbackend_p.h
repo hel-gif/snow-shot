@@ -16,4 +16,6 @@ struct WindowsHotKeyInputApi {
 createWindowsGlobalShortcutBackend(WindowsHotKeyInputApi api);
 // Claims combinations that RegisterHotKey cannot take because another component owns them.
 [[nodiscard]] std::unique_ptr<GlobalShortcutBackend> createWindowsLowLevelShortcutBackend();
+// Native registration first, low-level hook for the combinations it cannot take.
+[[nodiscard]] std::unique_ptr<GlobalShortcutBackend> createWindowsCompositeShortcutBackend();
 } // namespace snow_shot::presentation

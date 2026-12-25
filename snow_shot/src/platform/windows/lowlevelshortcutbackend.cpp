@@ -5,6 +5,7 @@
 #include <QCoreApplication>
 #include <QHash>
 #include <QMetaObject>
+#include <QSet>
 
 #include <memory>
 #include <utility>
@@ -149,6 +150,57 @@ class WindowsLowLevelShortcutBackend final : public GlobalShortcutBackend {
 
 std::unique_ptr<GlobalShortcutBackend> createWindowsLowLevelShortcutBackend() {
     return std::make_unique<WindowsLowLevelShortcutBackend>();
+}
+
+namespace {
+
+// Keeps the platform registrations untouched and only diverts the combinations
+// another component already owns.
+class WindowsCompositeShortcutBackend final : public GlobalShortcutBackend {
+  public:
+    WindowsCompositeShortcutBackend()
+        : m_native(createWindowsGlobalShortcutBackend(WindowsHotKeyInputApi{})),
+          m_hook(createWindowsLowLevelShortcutBackend()) {}
+    void setActivationHandler(ActivationHandler handler) override {
+        m_native->setActivationHandler(handler);
+        m_hook->setActivationHandler(std::move(handler));
+    }
+    [[nodiscard]] GlobalShortcutValidationResult
+    validateShortcut(const shortcuts::ShortcutBinding& binding) const override {
+        return m_native->validateShortcut(binding);
+    }
+    [[nodiscard]] GlobalShortcutBackendResult
+    registerShortcut(int registrationId, const shortcuts::ShortcutBinding& binding) override {
+        const auto native = m_native->registerShortcut(registrationId, binding);
+        if (native.registered || native.failureReason != GlobalShortcutFailureReason::AlreadyInUse)
+            return native;
+        const auto hooked = m_hook->registerShortcut(registrationId, binding);
+        if (hooked.registered) {
+            m_hookedIds.insert(registrationId);
+        }
+        return hooked;
+    }
+    void unregisterShortcut(int registrationId) override {
+        if (m_hookedIds.remove(registrationId)) {
+            m_hook->unregisterShortcut(registrationId);
+            return;
+        }
+        m_native->unregisterShortcut(registrationId);
+    }
+    [[nodiscard]] std::optional<GlobalShortcutInputState> inputState(int id) const override {
+        return m_hookedIds.contains(id) ? m_hook->inputState(id) : m_native->inputState(id);
+    }
+
+  private:
+    std::unique_ptr<GlobalShortcutBackend> m_native;
+    std::unique_ptr<GlobalShortcutBackend> m_hook;
+    QSet<int> m_hookedIds;
+};
+
+} // namespace
+
+std::unique_ptr<GlobalShortcutBackend> createWindowsCompositeShortcutBackend() {
+    return std::make_unique<WindowsCompositeShortcutBackend>();
 }
 
 } // namespace snow_shot::presentation

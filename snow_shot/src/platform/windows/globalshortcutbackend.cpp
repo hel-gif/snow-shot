@@ -59,9 +59,6 @@ class WindowsGlobalShortcutBackend final : public GlobalShortcutBackend,
     }
     void setActivationHandler(ActivationHandler handler) override {
         m_handler = std::move(handler);
-        if (m_fallback) {
-            m_fallback->setActivationHandler(m_handler);
-        }
     }
     GlobalShortcutValidationResult
     validateShortcut(const shortcuts::ShortcutBinding& binding) const override {
@@ -82,18 +79,6 @@ class WindowsGlobalShortcutBackend final : public GlobalShortcutBackend,
             return {true, GlobalShortcutFailureReason::None, 0};
         }
         const DWORD error = GetLastError();
-        if (error == ERROR_HOTKEY_ALREADY_REGISTERED &&
-            (native.modifiers & (MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_WIN)) != 0) {
-            if (!m_fallback) {
-                m_fallback = createWindowsLowLevelShortcutBackend();
-                m_fallback->setActivationHandler(m_handler);
-            }
-            const auto fallback = m_fallback->registerShortcut(registrationId, binding);
-            if (fallback.registered) {
-                m_hookedIds.insert(registrationId);
-            }
-            return fallback;
-        }
         return {false,
                 error == ERROR_HOTKEY_ALREADY_REGISTERED ? GlobalShortcutFailureReason::AlreadyInUse
                                                          : GlobalShortcutFailureReason::SystemError,
@@ -101,16 +86,11 @@ class WindowsGlobalShortcutBackend final : public GlobalShortcutBackend,
     }
     void unregisterShortcut(int registrationId) override {
         m_nativeShortcuts.remove(registrationId);
-        if (m_hookedIds.remove(registrationId) && m_fallback) {
-            m_fallback->unregisterShortcut(registrationId);
-        }
         if (m_registeredIds.remove(registrationId)) {
             m_inputApi.unregisterHotKey(nullptr, registrationId);
         }
     }
     std::optional<GlobalShortcutInputState> inputState(int id) const override {
-        if (m_hookedIds.contains(id) && m_fallback)
-            return m_fallback->inputState(id);
         if (!m_inputApi.available() || (id != 0 && !m_nativeShortcuts.contains(id)))
             return std::nullopt;
         const auto down = [this](int key) { return (m_inputApi.keyState(key) & 0x8000) != 0; };
@@ -141,15 +121,13 @@ class WindowsGlobalShortcutBackend final : public GlobalShortcutBackend,
     QHash<int, NativeShortcut> m_nativeShortcuts;
     ActivationHandler m_handler;
     QSet<int> m_registeredIds;
-    QSet<int> m_hookedIds;
-    std::unique_ptr<GlobalShortcutBackend> m_fallback;
     bool m_filterInstalled = false;
 };
 
 } // namespace
 
 std::unique_ptr<GlobalShortcutBackend> createWindowsGlobalShortcutBackend() {
-    return createWindowsGlobalShortcutBackend(WindowsHotKeyInputApi{});
+    return createWindowsCompositeShortcutBackend();
 }
 
 std::unique_ptr<GlobalShortcutBackend>
