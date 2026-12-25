@@ -149,6 +149,18 @@ jobs:
           $text = Get-Content -LiteralPath $file -Raw
           Set-Content -LiteralPath $file -Value $text.Replace('mg-chao/snow-shot', 'hel-gif/snow-shot') -NoNewline
 
+      - name: Trust the release key of this repository
+        shell: pwsh
+        run: |
+          $source = '.github/update-key/update-trusted-keys.json'
+          $target = 'snow_shot/rust/snow-shot-updater/resources/update-trusted-keys.json'
+          if (Test-Path -LiteralPath $source) {
+            Copy-Item -LiteralPath $source -Destination $target -Force
+            "trusted keys replaced: $((Get-Content -LiteralPath $target -Raw).Length) bytes"
+          } else {
+            'no repository release key committed; the upstream keys stay in place'
+          }
+
       - name: Cache native dependencies
         uses: actions/cache@v4
         with:
@@ -191,10 +203,34 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/package-snow-shot.ps1 -Architecture x64 -SkipBuild -Parallelism $env:NUMBER_OF_PROCESSORS
-          $installers = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -Filter '*mini*.exe' -File |
-            Where-Object { $_.Length -gt 1MB })
-          if ($installers.Count -eq 0) { throw 'No Mini installer was produced.' }
-          $installers | ForEach-Object { "installer: $($_.Name) $($_.Length)" }
+          $outputs = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
+            Where-Object { $_.Name -like 'snow-shot-mini-*-windows-x64-*' })
+          foreach ($pattern in @('*-online.exe', '*-online-update.zip', '*-portable.zip', '*-online-update.manifest.json', '*-portable.manifest.json')) {
+            if (-not @($outputs | Where-Object { $_.Name -like $pattern }).Count) { throw "Missing package output: $pattern" }
+          }
+          $outputs | ForEach-Object { "package output: $($_.Name) $($_.Length)" }
+
+      - name: Sign the update feed
+        shell: pwsh
+        env:
+          SIGNING_KEY: ${{ secrets.SNOW_SHOT_UPDATE_KEY }}
+        run: |
+          $dir = 'build/snow-shot-msvc-release'
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_KEY)) {
+            'no SNOW_SHOT_UPDATE_KEY configured; the release ships without an in-app update feed'
+            exit 0
+          }
+          $exe = @(Get-ChildItem -LiteralPath $dir -File -Filter 'snow-shot-mini-*-windows-x64-online.exe' | Select-Object -First 1)
+          if ($exe.Count -eq 0) { throw 'Cannot determine the package version.' }
+          $version = $exe[0].Name -replace '^snow-shot-mini-', '' -replace '-windows-x64-online\.exe$', ''
+          $key = Join-Path $env:RUNNER_TEMP 'update-key.pem'
+          try {
+            [IO.File]::WriteAllText($key, $env:SIGNING_KEY, [Text.UTF8Encoding]::new($false))
+            ./scripts/sign-mini-update-feed.ps1 -BuildDirectory $dir -Version $version -KeyId 'fork-2026-12' -PrivateKeyPath $key
+          } finally {
+            Remove-Item -LiteralPath $key -Force -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem -LiteralPath $dir -Filter 'latest-version-mini.json' | ForEach-Object { "feed: $($_.Name) $($_.Length)" }
 
       - name: Publish release
         shell: pwsh
@@ -204,7 +240,15 @@ jobs:
           $tag = '${{ needs.sync.outputs.tag }}'
           $notes = "Windows Mini build of upstream $tag."
           $assets = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
-            Where-Object { $_.Name -like '*mini*' -and $_.Extension -in @('.exe', '.sha256', '.json') } |
+            Where-Object {
+              $_.Name -like 'snow-shot-mini-*-windows-x64-online.exe' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-online.exe.sha256' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-online-update.zip' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-online-update.zip.sha256' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-portable.zip' -or
+              $_.Name -like 'snow-shot-mini-*-windows-x64-portable.zip.sha256' -or
+              $_.Name -eq 'latest-version-mini.json'
+            } |
             ForEach-Object { $_.FullName })
           if ($assets.Count -eq 0) { throw 'Nothing to publish.' }
           gh release view $tag 2>$null
