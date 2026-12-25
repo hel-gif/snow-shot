@@ -162,6 +162,13 @@ jobs:
           submodules: recursive
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          # Same pin as the upstream release recipe: a moving stable would make this
+          # pipeline fail on toolchain drift the author never sees.
+          toolchain: 1.97.1
+
+      - name: Cache the Rust toolchain
+        uses: Swatinem/rust-cache@v2
 
       - name: Point the updater at this repository
         shell: pwsh
