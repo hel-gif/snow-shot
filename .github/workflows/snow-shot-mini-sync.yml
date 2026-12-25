@@ -83,6 +83,11 @@ jobs:
             echo "build=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          if [ -z "$seen" ]; then
+            echo "No upstream release has been built yet."
+            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if python3 - "$last" "$SYNC_INTERVAL_DAYS" <<'PY'
           import datetime, sys
           last, days = sys.argv[1], int(sys.argv[2])
@@ -122,32 +127,6 @@ jobs:
           echo "Could not push the merged upstream commits." >&2
           exit 1
 
-      - name: Record sync time
-        if: steps.decide.outputs.build == 'true'
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import datetime, json, pathlib
-          path = pathlib.Path(".github/sync-state.json")
-          state = json.loads(path.read_text()) if path.exists() else {}
-          state["lastSync"] = datetime.date.today().isoformat()
-          path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
-          PY
-          git add "$STATE_FILE"
-          if git diff --cached --quiet; then
-            exit 0
-          fi
-          git commit -m "chore: record sync time"
-          for attempt in 1 2 3; do
-            if git push origin HEAD:main; then
-              exit 0
-            fi
-            git fetch origin main
-            git merge --no-edit origin/main
-            sleep 5
-          done
-          exit 1
-
   build:
     needs: sync
     if: needs.sync.outputs.build == 'true'
@@ -172,8 +151,17 @@ jobs:
           # pipeline fail on toolchain drift the author never sees.
           toolchain: 1.97.1
 
-      - name: Cache the Rust toolchain
+      - name: Cache the Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          # CMake drives cargo with an explicit target directory, so every workspace has to
+          # be told where its artifacts land or the cache never hits.
+          workspaces: |
+            snow-crates -> ../build/${{ env.SNOW_PRESET }}/cargo
+            snow_rust_ffi -> ../build/${{ env.SNOW_PRESET }}/cargo
+            snow-draw-engine -> ../build/${{ env.SNOW_PRESET }}/cargo
+            snow_draw_qt -> ../build/${{ env.SNOW_PRESET }}/cargo
+          cache-on-failure: true
 
       - name: Point the updater at this repository
         shell: pwsh
@@ -181,6 +169,9 @@ jobs:
           $file = 'snow_shot/rust/snow-shot-updater/src/github.rs'
           $text = Get-Content -LiteralPath $file -Raw
           Set-Content -LiteralPath $file -Value $text.Replace('mg-chao/snow-shot', 'hel-gif/snow-shot') -NoNewline
+          $rewritten = Get-Content -LiteralPath $file -Raw
+          if ($rewritten -match 'mg-chao/snow-shot') { throw 'The upstream slug survived the rewrite; updates would poll the wrong repository.' }
+          if ($rewritten -notmatch 'hel-gif/snow-shot') { throw 'The updater does not point at this repository.' }
 
       - name: Trust the release key of this repository
         shell: pwsh
@@ -220,7 +211,9 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path -LiteralPath '.tools/qt')) {
-            ./scripts/build-static-qt.ps1 -InstallPrefix .tools/qt -Parallelism $env:NUMBER_OF_PROCESSORS
+            ./scripts/build-static-qt.ps1 -Architecture $env:SNOW_ARCHITECTURE -InstallPrefix .tools/qt `
+              -DependencyPrefix ".tools/vcpkg/installed/static/$env:SNOW_ARCHITECTURE-windows-static" `
+              -Parallelism $env:NUMBER_OF_PROCESSORS
           }
 
       - name: Validate the toolchain
@@ -232,6 +225,8 @@ jobs:
         run: |
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
             choco install nsis -y --no-progress
+            # The packaging run happens in a later step, so the PATH has to survive this one.
+            "${env:ProgramFiles(x86)}\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
             $env:PATH = "${env:ProgramFiles(x86)}\NSIS;$env:PATH"
           }
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw 'NSIS is unavailable.' }
@@ -322,6 +317,7 @@ jobs:
           $file = '.github/sync-state.json'
           $state = Get-Content -LiteralPath $file -Raw | ConvertFrom-Json
           $state | Add-Member -NotePropertyName upstreamTag -NotePropertyValue '${{ needs.sync.outputs.tag }}' -Force
+          $state | Add-Member -NotePropertyName lastSync -NotePropertyValue ([DateTime]::UtcNow.ToString('yyyy-MM-dd')) -Force
           $state | ConvertTo-Json | Set-Content -LiteralPath $file
           git config user.name "sync-bot"
           git config user.email "sync-bot@users.noreply.github.com"
@@ -339,14 +335,15 @@ jobs:
           }
           throw 'Could not record the built release.'
 
-      - name: Delete intermediate artifacts
+      - name: Remove intermediate artifacts
         if: always()
         shell: pwsh
         run: |
-          foreach ($path in @('build', 'artifacts')) {
+          # Only the Rust target directories survive: the cache step saves them after this
+          # one, and a failed delete here must not turn a published release red.
+          foreach ($path in @('artifacts')) {
             if (Test-Path -LiteralPath $path) {
-              Remove-Item -LiteralPath $path -Recurse -Force
-              "removed $path"
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
             }
           }
 
