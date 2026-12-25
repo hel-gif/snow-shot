@@ -201,10 +201,6 @@ jobs:
         shell: pwsh
         run: ./scripts/bootstrap.ps1 -Qt6Dir .tools/qt -VcpkgVariants Static
 
-      - name: Build Mini
-        shell: pwsh
-        run: ./scripts/build.ps1 -Preset snow-shot-msvc-release -SkipBootstrap
-
       - name: Prepare NSIS
         shell: pwsh
         run: |
@@ -214,10 +210,10 @@ jobs:
           }
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) { throw 'NSIS is unavailable.' }
 
-      - name: Package the Mini installer
+      - name: Build and package Mini
         shell: pwsh
         run: |
-          ./scripts/package-snow-shot.ps1 -Architecture x64 -SkipBuild -Parallelism $env:NUMBER_OF_PROCESSORS
+          ./scripts/package-snow-shot.ps1 -Architecture x64 -Parallelism $env:NUMBER_OF_PROCESSORS
           $outputs = @(Get-ChildItem -LiteralPath 'build/snow-shot-msvc-release' -File |
             Where-Object { $_.Name -like 'snow-shot-mini-*-windows-x64-*' })
           foreach ($pattern in @('*-online.exe', '*-online-update.zip', '*-portable.zip', '*-online-update.manifest.json', '*-portable.manifest.json')) {
@@ -294,6 +290,17 @@ jobs:
             Start-Sleep -Seconds 5
           }
           throw 'Could not record the built release.'
+
+      - name: Delete intermediate artifacts
+        if: always()
+        shell: pwsh
+        run: |
+          foreach ($path in @('build', 'artifacts')) {
+            if (Test-Path -LiteralPath $path) {
+              Remove-Item -LiteralPath $path -Recurse -Force
+              "removed $path"
+            }
+          }
 
   lock:
     needs: [sync, build]
