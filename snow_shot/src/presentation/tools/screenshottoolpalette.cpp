@@ -10235,15 +10235,17 @@ void ScreenshotToolPalette::createMoveActionFamily() {
                                    QStringLiteral("recapture"));
     layout->addWidget(m_recaptureButton);
     addStyleToolbarSpacing(layout, STYLE_ITEM_SPACING);
-    m_showQrCodeButton = createScreenshotToolPaletteStyleActionButton(
-        m_moveActionControls, "Show QR code", outlined_icons::Qrcode(),
-        actionButtonMetrics(m_physicalScale));
-    m_showQrCodeButton->setObjectName(QStringLiteral("screenshotShowQrCodeButton"));
-    layout->addWidget(m_showQrCodeButton);
-    connect(m_showQrCodeButton, &adqt::widgets::AdButton::clicked, this, [this]() {
-        setQrCodeState(m_qrCodeAvailable, !m_qrCodeVisible, m_qrCodeError);
-        emit qrCodeVisibilityRequested(m_qrCodeVisible);
-    });
+    if (snow_shot::app::edition::qrRecognition) {
+        m_showQrCodeButton = createScreenshotToolPaletteStyleActionButton(
+            m_moveActionControls, "Show QR code", outlined_icons::Qrcode(),
+            actionButtonMetrics(m_physicalScale));
+        m_showQrCodeButton->setObjectName(QStringLiteral("screenshotShowQrCodeButton"));
+        layout->addWidget(m_showQrCodeButton);
+        connect(m_showQrCodeButton, &adqt::widgets::AdButton::clicked, this, [this]() {
+            setQrCodeState(m_qrCodeAvailable, !m_qrCodeVisible, m_qrCodeError);
+            emit qrCodeVisibilityRequested(m_qrCodeVisible);
+        });
+    }
     addStyleToolbarSpacing(layout, STYLE_GROUP_SPACING * 2);
     layout->addWidget(createStyleToolbarSeparator(m_moveActionControls));
     addStyleToolbarSpacing(layout, STYLE_GROUP_SPACING * 2);

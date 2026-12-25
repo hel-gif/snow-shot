@@ -132,6 +132,8 @@ jobs:
     if: needs.sync.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 340
+    env:
+      CMAKE_PREFIX_PATH: ${{ github.workspace }}\.tools\qt
     steps:
       - uses: actions/checkout@v4
         with:
