@@ -174,14 +174,6 @@ jobs:
         shell: pwsh
         run: ./scripts/build.ps1 -Preset snow-shot-msvc-release -SkipBootstrap
 
-      - name: Stage Mini
-        shell: pwsh
-        run: |
-          $stage = 'artifacts/snow-shot-mini'
-          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
-          cmake --install build/snow-shot-msvc-release --config Release --component SnowShotMini --prefix $stage
-          if ($LASTEXITCODE -ne 0) { throw 'Mini install failed.' }
-
       - name: Prepare NSIS
         shell: pwsh
         run: |
@@ -237,7 +229,7 @@ jobs:
 
   lock:
     needs: [sync, build]
-    if: failure()
+    if: failure() || cancelled()
     runs-on: ubuntu-latest
     permissions:
       contents: write
