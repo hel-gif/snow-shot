@@ -159,6 +159,10 @@ jobs:
           key: mini-native-${{ needs.sync.outputs.tag }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'scripts/qt-toolchain.json') }}
           restore-keys: mini-native-
 
+      - name: Install native dependencies
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1 -VcpkgVariants Static -SkipQtValidation
+
       - name: Prepare static Qt
         shell: pwsh
         run: |
@@ -166,7 +170,7 @@ jobs:
             ./scripts/build-static-qt.ps1 -InstallPrefix .tools/qt -Parallelism $env:NUMBER_OF_PROCESSORS
           }
 
-      - name: Bootstrap
+      - name: Validate the toolchain
         shell: pwsh
         run: ./scripts/bootstrap.ps1 -Qt6Dir .tools/qt -VcpkgVariants Static
 
