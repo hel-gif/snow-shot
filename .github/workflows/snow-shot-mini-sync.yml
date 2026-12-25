@@ -23,6 +23,11 @@
 #  10. patched scripts/build-static-qt.ps1: the archive directory is created before the
 #      download. His Save-RemoteFile opens the file without creating its parent, so a clean
 #      machine without that directory always failed with "Could not find a part of the path".
+#  11. added an NSIS install step: his packaging script only probes PATH and the two
+#      Program Files roots, and windows-latest ships no makensis.
+#  12. the Qt kit is cached through explicit restore/save steps instead of the cache
+#      action's post step, which is skipped when the job fails and so discarded a kit
+#      that had already been built.
 name: Mini sync and build
 
 on:
@@ -230,8 +235,9 @@ jobs:
           . scripts/snow-build-environment.ps1
           "version=$script:SnowQtVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
-      - name: Cache static Qt kit
-        uses: actions/cache@v4
+      - name: Restore static Qt kit
+        id: qt-kit
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.tool_cache }}\snow-qt\${{ steps.qt-toolchain.outputs.version }}\msvc2026_64-static-system-codecs
           key: snow-qt-static-system-codecs-v6-development-${{ steps.qt-toolchain.outputs.version }}-msvc2026-x64-${{ runner.os }}-${{ hashFiles('scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-timezone-without-cldr.patch', 'scripts/bootstrap.ps1', 'vcpkg.json', 'cmake/vcpkg-overlay-triplets/*-windows-static.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
@@ -251,6 +257,16 @@ jobs:
           "SNOW_QT_STATIC_DIR=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "Qt6_DIR=$qtDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      # Saved as soon as the kit exists: the cache action's own post step is skipped when
+      # the job fails, which threw away the 47 minute build twice.
+      - name: Save the static Qt kit
+        if: always() && steps.qt-kit.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.tool_cache }}\snow-qt\${{ steps.qt-toolchain.outputs.version }}\msvc2026_64-static-system-codecs
+          key: snow-qt-static-system-codecs-v6-development-${{ steps.qt-toolchain.outputs.version }}-msvc2026-x64-${{ runner.os }}-${{ hashFiles('scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-timezone-without-cldr.patch', 'scripts/bootstrap.ps1', 'vcpkg.json', 'cmake/vcpkg-overlay-triplets/*-windows-static.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
+
       - name: Verify native Qt timezone behavior
         shell: pwsh
         run: |
@@ -262,6 +278,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Qt timezone test build failed." }
           ctest --test-dir build/qt-timezone-size -R '^snow-qt-timezone-tests$' --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw "Qt timezone behavior tests failed." }
+
+      # His recipe assumed the runner image ships NSIS; windows-latest does not.
+      - name: Install the NSIS compiler
+        shell: pwsh
+        run: |
+          choco install nsis --no-progress -y
+          $nsisRoot = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
+          if (-not (Test-Path -LiteralPath (Join-Path $nsisRoot 'makensis.exe') -PathType Leaf)) {
+            throw 'NSIS installation did not produce makensis.exe.'
+          }
+          $nsisRoot | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Build, audit, and package statically
         shell: pwsh
