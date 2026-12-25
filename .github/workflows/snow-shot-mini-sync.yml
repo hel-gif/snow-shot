@@ -149,7 +149,9 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 340
     env:
-      CMAKE_PREFIX_PATH: ${{ github.workspace }}\.tools\qt
+      # The project resolves its static Qt kit from these variables, not from CMAKE_PREFIX_PATH.
+      SNOW_QT_STATIC_DIR: ${{ github.workspace }}\.tools\qt\lib\cmake\Qt6
+      Qt6_DIR: ${{ github.workspace }}\.tools\qt\lib\cmake\Qt6
       VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
       SNOW_ARCHITECTURE: x64
       SNOW_PRESET: snow-shot-msvc-release
@@ -194,8 +196,9 @@ jobs:
             .tools/qt
             .tools/vcpkg/downloads
             .tools/vcpkg/installed
-          key: mini-native-${{ needs.sync.outputs.tag }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'scripts/qt-toolchain.json') }}
-          restore-keys: mini-native-
+          # Same inputs the upstream recipe hashes: the static Qt kit is only valid for the
+          # exact toolchain, feature policy, source patches and overlay triplets it was built from.
+          key: mini-native-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', 'scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-*.patch', 'scripts/bootstrap.ps1', 'cmake/vcpkg-overlay-triplets/*.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
 
       - name: Install native dependencies
         shell: pwsh
@@ -210,7 +213,7 @@ jobs:
 
       - name: Validate the toolchain
         shell: pwsh
-        run: ./scripts/bootstrap.ps1 -Qt6Dir .tools/qt -VcpkgVariants Static
+        run: ./scripts/bootstrap.ps1 -Architecture x64 -VcpkgVariants Static -SkipDependencyInstall
 
       - name: Prepare NSIS
         shell: pwsh
