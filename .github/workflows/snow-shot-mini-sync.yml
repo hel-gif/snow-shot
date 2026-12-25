@@ -45,7 +45,8 @@ concurrency:
 
 env:
   UPSTREAM_REPOSITORY: mg-chao/snow-shot
-  SYNC_INTERVAL_DAYS: "31"
+  # Under the seven-day cache eviction window, so the Rust and static Qt caches stay warm.
+  SYNC_INTERVAL_DAYS: "6"
   LOCK_FILE: .github/sync-lock
   STATE_FILE: .github/sync-state.json
 
