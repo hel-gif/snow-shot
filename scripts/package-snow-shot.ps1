@@ -722,6 +722,9 @@ $allowedSystemImports = @(
     "userenv.dll",
     "uxtheme.dll",
     "version.dll",
+    # System32 component on every supported Windows release. The Release link of
+    # snow_shot.exe reaches the Windows Event Log API through a static dependency.
+    "wevtapi.dll",
     "windowscodecs.dll",
     "winhttp.dll",
     "winmm.dll",
