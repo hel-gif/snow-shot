@@ -16,8 +16,10 @@
 #      the single Mini package is worth.
 #   6. added: updater repository rewrite, trusted key install, feed signing, gh release.
 #   7. job env keeps his three variables; the Qt variables are exported by his own Qt step.
-#   8. one stale name in his rust-cache workspace list (`snow_draw_engine_qt`) is kept
-#      verbatim: the directory no longer exists and the action skips missing workspaces.
+#   8. dropped his rust artifact cache (rust-cache): the three workspace target directories
+#      land inside build/snow-shot-msvc-release/cargo, which the build tree cache already
+#      carries, and restoring it after the tree replaced newer objects with older ones. One
+#      name in his workspace list (`snow_draw_engine_qt`) no longer resolves at all.
 #   9. package discovery names the three manifests the Mini packaging writes
 #      (-online, -online-update, -portable); the author's recipe assumed two.
 #  10. patched scripts/build-static-qt.ps1: the archive directory is created before the
@@ -395,15 +397,6 @@ jobs:
           script: |
             core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
             core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            snow-crates -> ../build/snow-shot-msvc-release/cargo
-            snow_draw_engine_qt -> ../build/snow-shot-msvc-release/cargo
-            snow_rust_ffi -> ../build/snow-shot-msvc-release/cargo
-          cache-on-failure: true
 
       # The license bundle reads each workspace with `cargo metadata --locked --offline`
       # (scripts/collect-third-party-licenses.ps1:176). The build itself only downloads the
