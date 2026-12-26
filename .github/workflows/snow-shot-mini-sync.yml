@@ -34,6 +34,14 @@
 #  14. the pinned OCR runtime archive is fetched up front with retries and hash checked,
 #      then handed to packaging; his recipe let the packaging script download it from
 #      modelscope with a single attempt, after the two hour build.
+#  15. the license bundle resolves each workspace with `cargo metadata --locked --offline`,
+#      but the build only fills the registry cache with the crates the Windows target
+#      reaches; a crate used solely on another platform (chacha20, for the updater) was
+#      therefore absent and the offline call aborted packaging after the two hour build.
+#      The same metadata commands are now run online before the build to warm that cache.
+#  16. the OCR models (16 files, about 211 MB: five sets plus the paragraph model) are
+#      fetched up front too: packaging downloads them one attempt each, again after the
+#      build. They are staged into the same artifacts/ocr-models-<id> cache packaging reads.
 name: Mini sync and build
 
 on:
@@ -229,6 +237,58 @@ jobs:
           }
           throw 'Could not fetch the pinned OCR runtime archive.'
 
+      # The packaging step also pulls the five recognition models and the paragraph model
+      # (16 files, about 211 MB) from modelscope with one attempt each and no retry, again
+      # after the two hour build. They are staged here into the cache directory packaging
+      # reads (artifacts/ocr-models-<id>/<name>, package-snow-shot.ps1:1125), size and hash
+      # checked, so packaging reuses them and a slow mirror fails early instead.
+      - name: Fetch the pinned OCR models
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -LiteralPath 'snow_shot/packaging/snow-shot-ocr-asset-manifest.json' -Raw |
+            ConvertFrom-Json
+          $entries = @()
+          foreach ($model in $manifest.models) {
+            foreach ($file in $model.files) {
+              $entries += [pscustomobject]@{ Directory = "ocr-models-$($model.id)"; File = $file }
+            }
+          }
+          foreach ($file in $manifest.paragraph_model.files) {
+            $entries += [pscustomobject]@{ Directory = "ocr-models-$($manifest.paragraph_model.id)"; File = $file }
+          }
+          $root = Join-Path $env:GITHUB_WORKSPACE 'artifacts'
+          foreach ($entry in $entries) {
+            $directory = Join-Path $root $entry.Directory
+            $null = New-Item -ItemType Directory -Path $directory -Force
+            $path = Join-Path $directory $entry.File.name
+            $expectedSize = [long]$entry.File.size
+            $expectedHash = ([string]$entry.File.sha256).ToLowerInvariant()
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+              $present = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($present -ceq $expectedHash -and (Get-Item -LiteralPath $path).Length -eq $expectedSize) {
+                Write-Output "cached $($entry.File.name)"
+                continue
+              }
+            }
+            $fetched = $false
+            for ($attempt = 1; $attempt -le 3 -and -not $fetched; $attempt++) {
+              try {
+                Invoke-WebRequest -Uri $entry.File.url -OutFile $path -TimeoutSec 600 `
+                  -MaximumRedirection 5 -Headers @{ Referer = 'https://www.modelscope.cn/' }
+                $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($hash -cne $expectedHash) { throw "OCR model hash mismatch: $($entry.File.name)" }
+                if ((Get-Item -LiteralPath $path).Length -ne $expectedSize) { throw "OCR model size mismatch: $($entry.File.name)" }
+                $fetched = $true
+              }
+              catch {
+                Write-Warning $_.Exception.Message
+                if ($attempt -lt 3) { Start-Sleep -Seconds 20 }
+              }
+            }
+            if (-not $fetched) { throw "Could not fetch OCR model: $($entry.File.name)" }
+            Write-Output "fetched $($entry.File.name) ($expectedSize bytes)"
+          }
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -255,6 +315,28 @@ jobs:
             snow_draw_engine_qt -> ../build/snow-shot-msvc-release/cargo
             snow_rust_ffi -> ../build/snow-shot-msvc-release/cargo
           cache-on-failure: true
+
+      # The license bundle reads each workspace with `cargo metadata --locked --offline`
+      # (scripts/collect-third-party-licenses.ps1:176). The build itself only downloads the
+      # crates the Windows target resolves, so a crate reached solely on another platform
+      # never enters the registry cache and that offline call fails the packaging step after
+      # the build. Running the identical metadata commands online here populates the cache,
+      # so the offline call later is satisfied from it.
+      - name: Warm the Rust metadata cache
+        shell: pwsh
+        run: |
+          $targets = @(
+            @{ manifest = 'snow_rust_ffi/Cargo.toml'; options = @('--features', 'full') },
+            @{ manifest = 'snow-crates/crates/snow-ocr-process/Cargo.toml'; options = @('--no-default-features', '--features', 'crash-diagnostics,gpu') },
+            @{ manifest = 'snow_shot/rust/snow-shot-mcp/Cargo.toml'; options = @() },
+            @{ manifest = 'snow_shot/rust/snow-shot-updater/Cargo.toml'; options = @() }
+          )
+          foreach ($target in $targets) {
+            Write-Output "cargo metadata $($target.manifest)"
+            $options = $target.options
+            cargo metadata --locked --format-version 1 --manifest-path $target.manifest @options > $null
+            if ($LASTEXITCODE -ne 0) { throw "cargo metadata prefetch failed for $($target.manifest)" }
+          }
 
       # The opencv4 port pulls its test models from raw.githubusercontent.com, which
       # answers 501 under load and outlasts the three attempts inside vcpkg. Downloads and
