@@ -42,6 +42,16 @@
 #  16. the OCR models (16 files, about 211 MB: five sets plus the paragraph model) are
 #      fetched up front too: packaging downloads them one attempt each, again after the
 #      build. They are staged into the same artifacts/ocr-models-<id> cache packaging reads.
+#  17. the build tree is measured after packaging, whether or not packaging succeeded. It
+#      is the only input needed to decide how a later run could skip the two hour compile
+#      (Actions cache quota is 10 GB per repository, and an artifact has no such limit), so
+#      the number is collected now instead of guessed.
+#  18. the compiled tree is cached and restored, keyed only on the inputs that decide the
+#      compiled output, and saved after packaging whether that step succeeded or failed.
+#      Checkout stamps every source with the current time, so a cache hit would still rebuild
+#      everything; the sources are restamped to a fixed past date first. Restore uses the
+#      exact key only, never a prefix, because a tree built from other sources would look up
+#      to date and produce a stale binary. The save is gated on both editions having linked.
 name: Mini sync and build
 
 on:
@@ -189,6 +199,40 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      # The key covers everything that decides the compiled output and nothing else, so a
+      # change to a packaging script reuses the tree while a source or toolchain change does
+      # not. git ls-tree hashes committed content, which is exactly what the compile sees.
+      - name: Compose the build cache key
+        id: build-cache-key
+        shell: pwsh
+        run: |
+          $paths = @(
+            'CMakeLists.txt', 'CMakePresets.json', 'vcpkg.json', 'cmake',
+            'snow_shot', 'snow-crates', 'snow_rust_ffi', 'snow_draw_engine_qt',
+            'scripts/bootstrap.ps1', 'scripts/snow-build-environment.ps1',
+            'scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1',
+            'scripts/static-qt-features.json',
+            'scripts/qtbase-timezone-without-cldr.patch',
+            'scripts/qtbase-graphicsview-exposed-rect.patch'
+          )
+          $tree = @(& git ls-tree -r HEAD -- @paths)
+          if ($LASTEXITCODE -ne 0 -or $tree.Count -eq 0) {
+            throw 'Could not list the compile inputs; refusing to reuse a tree keyed on nothing.'
+          }
+          $material = ($tree -join "`n") + "|$env:ImageOS|$env:ImageVersion|$env:SNOW_PRESET"
+          $sha = [Security.Cryptography.SHA256]::Create()
+          try { $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($material)) } finally { $sha.Dispose() }
+          $digest = (([BitConverter]::ToString($bytes)) -replace '-', '').ToLowerInvariant().Substring(0, 24)
+          "key=snow-build-v1-$digest" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "build cache key snow-build-v1-$digest from $($tree.Count) tree entries (image $env:ImageOS $env:ImageVersion)"
+
+      - name: Restore the build tree
+        id: build-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build/snow-shot-msvc-release
+          key: ${{ steps.build-cache-key.outputs.key }}
+
       - name: Point the updater at this repository
         shell: pwsh
         run: |
@@ -210,6 +254,34 @@ jobs:
           } else {
             'no repository release key committed; the upstream keys stay in place'
           }
+
+      # A restored tree only skips work if the restored objects look newer than the sources,
+      # and checkout gives every source the current time. This stamps the tracked sources to
+      # a fixed past date, which is also why the restore must not use prefix keys: a tree
+      # built from other sources would look up to date and produce a stale binary.
+      - name: Normalize source timestamps
+        if: steps.build-cache.outputs.cache-hit == 'true'
+        shell: pwsh
+        run: |
+          $stamp = [datetime]::SpecifyKind([datetime]::new(2020, 1, 1, 0, 0, 0), [DateTimeKind]::Utc)
+          $root = $env:GITHUB_WORKSPACE
+          $files = @(& git ls-files -z) -join '' -split "`0"
+          $stamped = 0
+          $failed = 0
+          foreach ($file in $files) {
+            if (-not $file) { continue }
+            try {
+              $path = Join-Path $root $file
+              if (Test-Path -LiteralPath $path -PathType Leaf) {
+                [IO.File]::SetLastWriteTimeUtc($path, $stamp)
+                $stamped++
+              }
+            } catch {
+              $failed++
+            }
+          }
+          Write-Output "normalised $stamped tracked files to $($stamp.ToString('o')), $failed unreadable"
+          if ($stamped -eq 0) { throw 'No source timestamps could be normalised; the restored tree would be rebuilt in full.' }
 
       # Packaging would otherwise download this 11 MB archive from modelscope with a single
       # attempt, after the two hour build. Fetching it up front fails early and retries.
@@ -429,6 +501,61 @@ jobs:
       - name: Build, audit, and package statically
         shell: pwsh
         run: .\scripts\stage-snow-shot-release.ps1 -Architecture $env:SNOW_ARCHITECTURE -OcrRuntimeArchive '${{ steps.ocr-runtime.outputs.path }}'
+
+      # Diagnostic only, and it must never fail the job. The cache service caps a repository
+      # at 10 GB while an artifact has no such limit, so this tree's size decides whether a
+      # later run can restore the compile through the cache service or has to use an artifact.
+      - name: Measure the build tree
+        if: always()
+        shell: pwsh
+        run: |
+          try {
+            $root = 'build/snow-shot-msvc-release'
+            if (-not (Test-Path -LiteralPath $root -PathType Container)) {
+              Write-Output "the build tree was never created: $root"
+              exit 0
+            }
+            $files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)
+            $total = ($files | Measure-Object -Property Length -Sum).Sum
+            Write-Output ("build tree: {0} files, {1:N2} GB uncompressed" -f $files.Count, ($total / 1GB))
+            $groups = $files | Group-Object { ($_.FullName.Substring($root.Length + 1) -split '\\')[0] }
+            foreach ($group in $groups) {
+              $bytes = ($group.Group | Measure-Object -Property Length -Sum).Sum
+              Write-Output ("  {0,-26} {1,7} files {2,8:N2} GB" -f $group.Name, $group.Count, ($bytes / 1GB))
+            }
+            $pdbBytes = ($files | Where-Object { $_.Extension -eq '.pdb' } | Measure-Object -Property Length -Sum).Sum
+            Write-Output ("  {0,-26} {1,7}       {2,8:N2} GB" -f 'of which .pdb', ($files | Where-Object { $_.Extension -eq '.pdb' }).Count, ($pdbBytes / 1GB))
+            foreach ($file in ($files | Sort-Object Length -Descending | Select-Object -First 8)) {
+              Write-Output ("  largest {0,8:N2} GB  {1}" -f ($file.Length / 1GB), $file.FullName.Substring($root.Length + 1))
+            }
+          } catch {
+            Write-Output "build tree measurement failed: $($_.Exception.Message)"
+          }
+          exit 0
+
+      # Saving is gated on both linked executables, so a run that died during compilation
+      # never publishes a half-written tree that mtime checks would then mistake for current.
+      - name: Probe the build tree
+        id: build-tree
+        if: always()
+        shell: pwsh
+        run: |
+          $tree = 'build/snow-shot-msvc-release'
+          $linked = @(
+            (Join-Path $tree 'snow_shot\Release\snow_shot.exe'),
+            (Join-Path $tree 'snow_shot_mini\Release\snow_shot_mini.exe')
+          ) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }
+          $ready = ($linked.Count -eq 2)
+          "ready=$($ready.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Output "both editions linked: $ready ($($linked.Count) of 2)"
+
+      - name: Save the build tree
+        if: always() && steps.build-tree.outputs.ready == 'true' && steps.build-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: build/snow-shot-msvc-release
+          key: ${{ steps.build-cache-key.outputs.key }}
 
       - name: Locate the Mini package
         id: package
