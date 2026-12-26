@@ -52,6 +52,9 @@
 #      everything; the sources are restamped to a fixed past date first. Restore uses the
 #      exact key only, never a prefix, because a tree built from other sources would look up
 #      to date and produce a stale binary. The save is gated on both editions having linked.
+#  19. the sync merges the upstream release tag, not upstream/main. His branches move ahead
+#      of the published version, so merging main gave builds whose content was newer than
+#      the version they reported; only the tag of a published release is a valid sync target.
 name: Mini sync and build
 
 on:
@@ -161,13 +164,27 @@ jobs:
 
       - name: Merge upstream
         if: steps.decide.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
         run: |
           set -euo pipefail
           git config user.name "sync-bot"
           git config user.email "sync-bot@users.noreply.github.com"
           git remote add upstream "https://github.com/${UPSTREAM_REPOSITORY}.git"
           git fetch upstream --tags --force
-          git merge --no-edit "upstream/main"
+          # The release tag, never upstream/main: main carries commits that belong to no
+          # published version, so merging it would ship a build whose content is newer than
+          # the version number it reports. A build must match a released upstream tree.
+          if [ -z "${TAG}" ]; then
+            echo "No upstream release tag was resolved." >&2
+            exit 1
+          fi
+          git rev-parse --verify "refs/tags/${TAG}^{commit}"
+          if git merge-base --is-ancestor "refs/tags/${TAG}" HEAD; then
+            echo "Release ${TAG} is already merged."
+          else
+            git merge --no-edit "refs/tags/${TAG}"
+          fi
           git submodule update --init --recursive
           # Retry the push itself: a rebase that stops on a conflict would leave HEAD
           # detached, and the next push would then publish that half-applied commit to main.
