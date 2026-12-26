@@ -18,8 +18,8 @@
 #   7. job env keeps his three variables; the Qt variables are exported by his own Qt step.
 #   8. one stale name in his rust-cache workspace list (`snow_draw_engine_qt`) is kept
 #      verbatim: the directory no longer exists and the action skips missing workspaces.
-#   9. package discovery matches what the Mini packaging actually writes (it emits the
-#      inventory under `-update.manifest.json`, not `-online.manifest.json`).
+#   9. package discovery names the three manifests the Mini packaging writes
+#      (-online, -online-update, -portable); the author's recipe assumed two.
 #  10. patched scripts/build-static-qt.ps1: the archive directory is created before the
 #      download. His Save-RemoteFile opens the file without creating its parent, so a clean
 #      machine without that directory always failed with "Could not find a part of the path".
@@ -27,7 +27,13 @@
 #      Program Files roots, and windows-latest ships no makensis.
 #  12. the Qt kit is cached through explicit restore/save steps instead of the cache
 #      action's post step, which is skipped when the job fails and so discarded a kit
-#      that had already been built.
+#      that had already been built. The save only runs when the kit step itself succeeded.
+#  13. the static dependency install is retried as a whole: the opencv4 port pulls test
+#      models from raw.githubusercontent.com, which answers 501 often enough to exhaust
+#      the three attempts inside vcpkg and abort the port in seconds.
+#  14. the pinned OCR runtime archive is fetched up front with retries and hash checked,
+#      then handed to packaging; his recipe let the packaging script download it from
+#      modelscope with a single attempt, after the two hour build.
 name: Mini sync and build
 
 on:
@@ -197,6 +203,32 @@ jobs:
             'no repository release key committed; the upstream keys stay in place'
           }
 
+      # Packaging would otherwise download this 11 MB archive from modelscope with a single
+      # attempt, after the two hour build. Fetching it up front fails early and retries.
+      - name: Fetch the pinned OCR runtime
+        id: ocr-runtime
+        shell: pwsh
+        run: |
+          $archive = (Get-Content -LiteralPath 'snow_shot/packaging/snow-shot-ocr-asset-manifest.json' -Raw |
+            ConvertFrom-Json).runtime.archive
+          $target = Join-Path $env:RUNNER_TEMP $archive.name
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $archive.url -OutFile $target -TimeoutSec 600 -MaximumRedirection 5
+              $hash = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($hash -cne ([string]$archive.sha256).ToLowerInvariant()) { throw "OCR runtime hash mismatch: $hash" }
+              if ((Get-Item -LiteralPath $target).Length -ne [long]$archive.size) { throw 'OCR runtime size mismatch.' }
+              "path=$target" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+              Write-Output "OCR runtime ready: $((Get-Item -LiteralPath $target).Length) bytes"
+              exit 0
+            }
+            catch {
+              Write-Warning $_.Exception.Message
+              if ($attempt -lt 3) { Start-Sleep -Seconds 20 }
+            }
+          }
+          throw 'Could not fetch the pinned OCR runtime archive.'
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -224,9 +256,30 @@ jobs:
             snow_rust_ffi -> ../build/snow-shot-msvc-release/cargo
           cache-on-failure: true
 
+      # The opencv4 port pulls its test models from raw.githubusercontent.com, which
+      # answers 501 under load and outlasts the three attempts inside vcpkg. Downloads and
+      # installed packages are reused across attempts, so a repeat resumes rather than
+      # starting over.
       - name: Install static project dependencies
         shell: pwsh
-        run: .\scripts\bootstrap.ps1 -Architecture $env:SNOW_ARCHITECTURE -VcpkgVariants Static -SkipQtValidation
+        run: |
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            Write-Output "bootstrap attempt $attempt of 3"
+            $failed = $null
+            try {
+              .\scripts\bootstrap.ps1 -Architecture $env:SNOW_ARCHITECTURE -VcpkgVariants Static -SkipQtValidation
+            }
+            catch {
+              $failed = $_.Exception.Message
+            }
+            if (-not $failed) {
+              Write-Output 'bootstrap succeeded'
+              exit 0
+            }
+            Write-Warning $failed
+            if ($attempt -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          throw 'bootstrap.ps1 failed three times.'
 
       - name: Resolve repository Qt toolchain
         id: qt-toolchain
@@ -243,6 +296,7 @@ jobs:
           key: snow-qt-static-system-codecs-v6-development-${{ steps.qt-toolchain.outputs.version }}-msvc2026-x64-${{ runner.os }}-${{ hashFiles('scripts/qt-toolchain.json', 'scripts/build-static-qt.ps1', 'scripts/snow-build-environment.ps1', 'scripts/static-qt-features.json', 'scripts/qtbase-timezone-without-cldr.patch', 'scripts/bootstrap.ps1', 'vcpkg.json', 'cmake/vcpkg-overlay-triplets/*-windows-static.cmake', 'cmake/vcpkg-overlay-ports/zlib/**') }}
 
       - name: Prepare Qt LTS static kit
+        id: qt-kit-build
         shell: pwsh
         run: |
           . scripts/snow-build-environment.ps1
@@ -260,7 +314,7 @@ jobs:
       # Saved as soon as the kit exists: the cache action's own post step is skipped when
       # the job fails, which threw away the 47 minute build twice.
       - name: Save the static Qt kit
-        if: always() && steps.qt-kit.outputs.cache-hit != 'true'
+        if: steps.qt-kit.outputs.cache-hit != 'true' && steps.qt-kit-build.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -292,7 +346,7 @@ jobs:
 
       - name: Build, audit, and package statically
         shell: pwsh
-        run: .\scripts\stage-snow-shot-release.ps1 -Architecture $env:SNOW_ARCHITECTURE
+        run: .\scripts\stage-snow-shot-release.ps1 -Architecture $env:SNOW_ARCHITECTURE -OcrRuntimeArchive '${{ steps.ocr-runtime.outputs.path }}'
 
       - name: Locate the Mini package
         id: package
@@ -304,8 +358,11 @@ jobs:
           $names = @("$base-online.exe", "$base-online.exe.sha256",
             "$base-online-update.zip", "$base-online-update.zip.sha256",
             "$base-portable.zip", "$base-portable.zip.sha256")
-          $manifests = @(Get-ChildItem -LiteralPath $dir -Filter "$base-*.manifest.json" -File)
-          if ($manifests.Count -ne 2) { throw "Expected two Mini package manifests, found $($manifests.Count)." }
+          $manifests = @(
+            "$base-online.manifest.json",
+            "$base-online-update.manifest.json",
+            "$base-portable.manifest.json"
+          ) | ForEach-Object { Get-Item -LiteralPath (Join-Path $dir $_) -ErrorAction Stop }
           $packages = @($names | ForEach-Object { Get-Item -LiteralPath (Join-Path $dir $_) -ErrorAction Stop })
           $packages += $manifests
           $assets = ($packages | ForEach-Object { $_.FullName }) -join "`n"
